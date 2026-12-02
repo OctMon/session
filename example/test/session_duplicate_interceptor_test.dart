@@ -132,6 +132,179 @@ void main() {
     });
   });
 
+  test('business keys reject blank strings', () {
+    expect(() => DuplicatePolicy.byKey('  '), throwsArgumentError);
+  });
+
+  group('per-request duplicate policies', () {
+    late HttpServer server;
+    late StreamIterator<HttpRequest> requests;
+    late Config config;
+
+    setUp(() async {
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      requests = StreamIterator(server);
+      config = Config(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          globalDuplicateInterceptor: true);
+    });
+
+    tearDown(() async {
+      await requests.cancel();
+      await server.close(force: true);
+    });
+
+    Future<HttpRequest> nextRequest() async {
+      expect(await requests.moveNext().timeout(_deadline), isTrue);
+      return requests.current;
+    }
+
+    Future<void> respond(HttpRequest request, {int statusCode = 200}) async {
+      await request.drain<void>();
+      request.response
+        ..statusCode = statusCode
+        ..headers.contentType = ContentType.json
+        ..write('{"code":"0","data":{}}');
+      await request.response.close();
+    }
+
+    test('same business key is rejected across sessions and timestamps',
+        () async {
+      final policy = DuplicatePolicy.byKey('account1:7days');
+      Future<Result> fetch(int timestamp) => Session(config: config).post(
+            '/statistics',
+            data: {'days': 7, 'requestTimestamp': timestamp},
+            duplicatePolicy: policy,
+          );
+
+      final first = fetch(1);
+      final pending = await nextRequest();
+      for (final timestamp in [2, 3]) {
+        final duplicate = await fetch(timestamp).timeout(_deadline);
+        expect(duplicate.isDuplicateRequest, isTrue);
+        expect(duplicate.error?.type, DioExceptionType.cancel);
+        expect(duplicate.message, config.errorCancel);
+      }
+      await respond(pending);
+      expect((await first.timeout(_deadline)).valid, isTrue);
+      final retry = fetch(4);
+      await respond(await nextRequest());
+      expect((await retry.timeout(_deadline)).valid, isTrue);
+    });
+
+    test('different dates, accounts, methods and URIs can overlap', () async {
+      final session = Session(config: config);
+      const path = '/statistics';
+      final policy = DuplicatePolicy.byKey('account1:7days');
+      final first = session.post(path,
+          data: {'days': 7, 'requestTimestamp': 1}, duplicatePolicy: policy);
+      final pending = await nextRequest();
+      final otherDates = session.post(path,
+          data: {'days': 14, 'requestTimestamp': 1},
+          duplicatePolicy: DuplicatePolicy.byKey('account1:14days'));
+      await respond(await nextRequest());
+      final otherAccount = session.post(path,
+          duplicatePolicy: DuplicatePolicy.byKey('account2:7days'));
+      await respond(await nextRequest());
+      final otherMethod = session.get(path, duplicatePolicy: policy);
+      await respond(await nextRequest());
+      final otherUri = session.post('/other', duplicatePolicy: policy);
+      await respond(await nextRequest());
+      await respond(pending);
+      final results = await Future.wait(
+          [first, otherDates, otherAccount, otherMethod, otherUri]);
+      expect(results.map((result) => result.valid), everyElement(isTrue));
+    });
+
+    test('explicit bypass overrides both legacy switches', () async {
+      final session = Session(config: config);
+      final first = session.get('/bypass');
+      final pending = await nextRequest();
+      final bypass = session.get('/bypass',
+          duplicateInterceptor: true,
+          duplicatePolicy: const DuplicatePolicy.disabled());
+      await respond(await nextRequest());
+      expect((await bypass.timeout(_deadline)).valid, isTrue);
+      expect((await session.get('/bypass')).isDuplicateRequest, isTrue);
+      await respond(pending);
+      expect((await first.timeout(_deadline)).valid, isTrue);
+    });
+
+    test('uses final URI and keeps legacy and business registrations separate',
+        () async {
+      final session = Session(
+          config: config, onRequest: (options) => options..path = '/rewritten');
+      final policy = DuplicatePolicy.byKey('account1:7days');
+      final first = session.get('/original', duplicatePolicy: policy);
+      final pending = await nextRequest();
+      final other = Session(config: config);
+      final duplicate = await other.get('/rewritten', duplicatePolicy: policy);
+      expect(duplicate.isDuplicateRequest, isTrue);
+      final legacy = other.get('/rewritten');
+      await respond(await nextRequest());
+      await respond(pending);
+      expect((await legacy.timeout(_deadline)).valid, isTrue);
+      expect((await first.timeout(_deadline)).valid, isTrue);
+    });
+
+    test('onRequest can set a policy and an explicit request can override it',
+        () async {
+      const path = '/global-policy';
+      final session = Session(
+        config: Config(baseUrl: config.baseUrl),
+        onRequest: (RequestOptions options) {
+          DuplicatePolicy.byKey('account1').applyToRequest(options);
+          expect(options.extra, isEmpty);
+          return options;
+        },
+      );
+      final first = session.get(path);
+      final pending = await nextRequest();
+      final duplicate = await session.get(path).timeout(_deadline);
+      expect(duplicate.isDuplicateRequest, isTrue);
+
+      final bypass =
+          session.get(path, duplicatePolicy: const DuplicatePolicy.disabled());
+      await respond(await nextRequest());
+      expect((await bypass.timeout(_deadline)).valid, isTrue);
+      await respond(pending);
+      expect((await first.timeout(_deadline)).valid, isTrue);
+    });
+
+    test('HTTP errors, timeouts and caller cancellation release business keys',
+        () async {
+      final session = Session(config: config);
+      final policy = DuplicatePolicy.byKey('account1:7days');
+      Future<Result> fetch([CancelToken? token]) => session.request('/release',
+          duplicatePolicy: policy, cancelToken: token);
+
+      final badResponse = fetch();
+      await respond(await nextRequest(), statusCode: 500);
+      expect((await badResponse).error?.type, DioExceptionType.badResponse);
+
+      final timeoutSession = Session(
+          config: Config(
+              baseUrl: config.baseUrl,
+              receiveTimeout: const Duration(milliseconds: 200)));
+      final timedOut =
+          timeoutSession.request('/release', duplicatePolicy: policy);
+      await nextRequest();
+      expect((await timedOut).error?.type, DioExceptionType.receiveTimeout);
+
+      final token = CancelToken();
+      final cancelled = fetch(token);
+      await nextRequest();
+      token.cancel('duplicate requests');
+      final result = await cancelled;
+      expect(result.error?.type, DioExceptionType.cancel);
+      expect(result.isDuplicateRequest, isFalse);
+
+      final retry = fetch();
+      await respond(await nextRequest());
+      expect((await retry.timeout(_deadline)).valid, isTrue);
+    });
+  });
+
   for (final global in [true, false]) {
     test('Session returns a cancelled Result (global=$global)', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -161,6 +334,7 @@ void main() {
               .timeout(_deadline);
           expect(duplicate.valid, isFalse);
           expect(duplicate.error?.type, DioExceptionType.cancel);
+          expect(duplicate.isDuplicateRequest, isTrue);
           expect(duplicate.message, config.errorCancel);
         }
       } finally {

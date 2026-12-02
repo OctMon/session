@@ -20,6 +20,27 @@ bool _isDebug() {
   return _debugFlag;
 }
 
+/// Controls how a single request participates in duplicate detection.
+class DuplicatePolicy {
+  static final _policies = Expando<DuplicatePolicy>();
+  final String? _key;
+
+  const DuplicatePolicy.disabled() : _key = null;
+
+  /// Rejects concurrent requests with the same method, URI and business key.
+  /// Include the account or tenant in [key] when the endpoint needs isolation.
+  DuplicatePolicy.byKey(String key) : _key = key {
+    if (key.trim().isEmpty) {
+      throw ArgumentError('The duplicate request key must not be blank.');
+    }
+  }
+
+  /// Sets the policy for a request inside [Session.onRequest].
+  void applyToRequest(RequestOptions options) {
+    _policies[options] = this;
+  }
+}
+
 class Config {
   static bool logEnable = _isDebug();
   static bool catchLogEnable = _isDebug();
@@ -118,6 +139,10 @@ class Result {
   final List list;
   final bool valid;
   final DioException? error;
+
+  /// Whether the request was rejected because the same key was in flight.
+  bool get isDuplicateRequest => error?.error is _DuplicateRequest;
+
   dynamic _model;
   List _models = [];
 
@@ -223,6 +248,7 @@ class Session {
     Options? options,
     Duration? connectTimeout,
     bool duplicateInterceptor = false,
+    DuplicatePolicy? duplicatePolicy,
     ProgressCallback? onSendProgress,
     ProgressCallback? onReceiveProgress,
   }) async {
@@ -245,8 +271,10 @@ class Session {
           },
         ),
       );
-    if (config.globalDuplicateInterceptor || duplicateInterceptor) {
-      _dio.interceptors.add(DioInterceptor());
+    final useLegacy = config.globalDuplicateInterceptor || duplicateInterceptor;
+    if (duplicatePolicy != null || useLegacy || onRequest != null) {
+      _dio.interceptors
+          .add(DioInterceptor._forRequest(duplicatePolicy, useLegacy));
     }
     if (Config.logEnable) {
       _dio.interceptors.add(
@@ -397,11 +425,13 @@ class Session {
     Map? data,
     Map<String, dynamic>? queryParameters,
     bool duplicateInterceptor = false,
+    DuplicatePolicy? duplicatePolicy,
   }) async {
     return request(path,
         data: data,
         queryParameters: queryParameters,
         duplicateInterceptor: duplicateInterceptor,
+        duplicatePolicy: duplicatePolicy,
         options: Options(method: 'get'));
   }
 
@@ -409,10 +439,12 @@ class Session {
     String path, {
     Map? data,
     bool duplicateInterceptor = false,
+    DuplicatePolicy? duplicatePolicy,
   }) async {
     return request(path,
         data: data,
         duplicateInterceptor: duplicateInterceptor,
+        duplicatePolicy: duplicatePolicy,
         options: Options(method: 'post'));
   }
 
@@ -446,23 +478,47 @@ void _printCatchLog(e) {
   }
 }
 
-final Map<String, RequestOptions> _activeRequests = {};
+class _DuplicateRequest {
+  const _DuplicateRequest();
+
+  @override
+  String toString() => 'duplicate requests';
+}
 
 class DioInterceptor extends Interceptor {
+  static final Map<String, RequestOptions> _activeRequests = {};
+  final DuplicatePolicy? _policy;
+  final bool _useLegacy;
+  final Expando<String> _registeredKeys = Expando<String>();
+
+  DioInterceptor() : this._forRequest(null, true);
+
+  DioInterceptor._forRequest(this._policy, this._useLegacy);
+
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    final key = options.uri.toString();
+    final policy = _policy ?? DuplicatePolicy._policies[options];
+    final businessKey = policy?._key;
+    if (businessKey == null && (policy != null || !_useLegacy)) {
+      super.onRequest(options, handler);
+      return;
+    }
+    final uri = options.uri.toString();
+    final key = businessKey == null
+        ? jsonEncode([uri])
+        : jsonEncode([options.method.toUpperCase(), uri, businessKey]);
     if (_activeRequests.containsKey(key)) {
       if (Config.catchLogEnable) {
-        print("duplicate requests: $key");
+        print("duplicate requests: $uri");
       }
       // Complete the interceptor chain so callers can finish awaiting the request.
       handler.reject(DioException.requestCancelled(
-          requestOptions: options, reason: "duplicate requests"));
+          requestOptions: options, reason: const _DuplicateRequest()));
       return;
     }
     // Keep the caller's CancelToken intact.
     _activeRequests[key] = options;
+    _registeredKeys[options] = key;
     super.onRequest(options, handler);
   }
 
@@ -479,10 +535,11 @@ class DioInterceptor extends Interceptor {
   }
 
   void _release(RequestOptions options) {
-    final key = options.uri.toString();
+    final key = _registeredKeys[options];
     // A rejected duplicate must not release the request that is still running.
     if (identical(_activeRequests[key], options)) {
       _activeRequests.remove(key);
+      _registeredKeys[options] = null;
     }
   }
 }

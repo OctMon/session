@@ -1,3 +1,7 @@
+## 1.6.0
+* Add per-request duplicate policies with business keys and an explicit bypass.
+* Expose `Result.isDuplicateRequest` for requests rejected by duplicate detection.
+
 ## 1.5.1
 * fix duplicate requests reject
 

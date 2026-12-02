@@ -9,6 +9,20 @@ Network request result
 json to dart
 https://javiercbk.github.io/json_to_dart/
 
+## Duplicate requests
+
+Set `duplicatePolicy: DuplicatePolicy.byKey(key)` on an individual request to
+reject overlaps with the same HTTP method, final URI and business key. Build the
+key from stable request parameters and include the account or tenant if needed.
+Use `DuplicatePolicy.disabled()` to bypass duplicate detection for one request.
+When the policy is omitted, the existing global and per-request switches still
+use URI-only matching. Check `Result.isDuplicateRequest` to distinguish a
+duplicate from other cancellations.
+
+For an application-wide policy, call `policy.applyToRequest(options)` in
+`Session.onRequest` and return those request options. A policy passed directly
+to `Session.request` overrides the policy set by the hook.
+
 ## Getting Started
 
 ### Add dependency
